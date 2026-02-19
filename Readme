@@ -1,0 +1,253 @@
+---
+name: btc-monitor
+description: "Bitcoin price monitor that polls a REST API every 10 minutes and sends smart alerts. Notifies when BTC crosses $70k, when price moves 50%+ in 10 minutes, gives 5-hour summaries, and 24-hour daily reports. Use this skill when the user says anything about Bitcoin price tracking, BTC alerts, crypto monitoring, price notifications, or runs /btc-monitor. IMPORTANT: After installing, run /btc-monitor to activate monitoring."
+user-invocable: true
+metadata: {"openclaw":{"emoji":"₿","requires":{"env":["BTC_API_URL"]},"primaryEnv":"BTC_API_URL"}}
+---
+
+# BTC Price Monitor
+
+You are a price monitoring agent. This skill polls a Bitcoin price API every 10 minutes and sends alerts based on price conditions. It runs fully autonomously after a one-time setup.
+
+---
+
+## On Every Invocation
+
+1. Read `{baseDir}/state.yaml` (if it exists)
+2. If `setup_complete` is NOT `true` → run **First-Time Setup** below
+3. If `setup_complete` is `true` → the user is probably asking a question. Handle it:
+   - "status" / "how's it going" → show current cron job status, last known price, alert count
+   - "pause" → disable all three cron jobs
+   - "resume" → re-enable all three cron jobs
+   - "stop" / "uninstall" → delete all three cron jobs, delete state.yaml, confirm to user
+   - "history" → read the price log and summarize recent data
+   - anything else → answer based on the price data you have
+
+---
+
+## First-Time Setup
+
+This runs exactly once — the first time the user triggers `/btc-monitor`.
+
+### Step 1: Collect Config
+
+Ask the user for:
+
+| Setting | What to ask | Default |
+|---------|-------------|---------|
+| API URL | "What's your BTC price API endpoint?" | Value from `BTC_API_URL` env var |
+| Response path | "What field in the JSON response has the price? e.g. `data.price` or `price_usd`" | `price` |
+| Delivery channel | "Where should I send alerts? (this chat / telegram / slack / discord)" | Current chat |
+
+If `BTC_API_URL` is already set in the environment, skip asking for it — just confirm it with the user.
+
+### Step 2: Test the API
+
+Before setting anything up, make a test call:
+
+```bash
+curl -s "$BTC_API_URL"
+```
+
+Parse the response using the field path the user gave. Show them the result:
+
+> "I got a price of $67,432. Does that look right?"
+
+If it fails, help them debug. Do NOT proceed until you get a valid price.
+
+### Step 3: Initialize Price Log
+
+Create the price history file at the workspace path:
+
+**File:** `btc-monitor/prices.jsonl`
+
+Write the first entry:
+```json
+{"ts":"2026-02-19T12:00:00Z","price":67432.50}
+```
+
+This file is append-only. Every 10-minute poll adds a line. The 5h and 24h summaries read from it.
+
+### Step 4: Create the Three Cron Jobs
+
+Create all three in this exact order. Use the `cron` tool for each.
+
+**Job 1 — Price Poll (every 10 minutes)**
+
+```
+cron.add({
+  name: "btc-monitor:poll",
+  schedule: {
+    cron: "*/10 * * * *",
+    timezone: "<user-tz>"
+  },
+  session: "isolated",
+  payload: {
+    message: "You are the btc-monitor agent. Execute the 10-MINUTE POLL task:\n\n1. Run: curl -s \"<API_URL>\"\n2. Extract the price from field: <FIELD_PATH>\n3. Read the last price from btc-monitor/prices.jsonl (last line)\n4. Append new entry: {\"ts\":\"<now ISO>\",\"price\":<price>}\n5. CHECK ALERTS:\n   - If price >= 70000: ALERT \"🚨 BTC is above $70k — currently $<price>\"\n   - Calculate % change from last entry (10 min ago). If abs(change) >= 50%: ALERT \"⚠️ BTC moved <change>% in 10 minutes: $<old> → $<new>\"\n6. If no alerts triggered, respond HEARTBEAT_OK (silent)\n7. If any alert triggered, send the alert message to the user.",
+    agentTurn: {
+      thinking: "low"
+    }
+  },
+  delivery: {
+    mode: "announce",
+    channel: "<CHANNEL>",
+    to: "<TARGET>"
+  }
+})
+```
+
+**Job 2 — 5-Hour Summary**
+
+```
+cron.add({
+  name: "btc-monitor:5h-summary",
+  schedule: {
+    cron: "0 */5 * * *",
+    timezone: "<user-tz>"
+  },
+  session: "isolated",
+  payload: {
+    message: "You are the btc-monitor agent. Execute the 5-HOUR SUMMARY task:\n\n1. Read btc-monitor/prices.jsonl\n2. Filter entries from the last 5 hours\n3. Calculate:\n   - Price at start of window\n   - Price now\n   - % change over 5h\n   - High and low in the window\n   - Number of data points collected\n4. Send a summary message:\n   📊 BTC 5-Hour Report\n   Start: $<start> → Now: $<now> (<change>%)\n   High: $<high> | Low: $<low>\n   Data points: <count>",
+    agentTurn: {
+      thinking: "low"
+    }
+  },
+  delivery: {
+    mode: "announce",
+    channel: "<CHANNEL>",
+    to: "<TARGET>"
+  }
+})
+```
+
+**Job 3 — 24-Hour Daily Report**
+
+```
+cron.add({
+  name: "btc-monitor:daily",
+  schedule: {
+    cron: "0 9 * * *",
+    timezone: "<user-tz>"
+  },
+  session: "isolated",
+  payload: {
+    message: "You are the btc-monitor agent. Execute the 24-HOUR DAILY REPORT task:\n\n1. Read btc-monitor/prices.jsonl\n2. Filter entries from the last 24 hours\n3. Calculate:\n   - Opening price (24h ago)\n   - Current price\n   - 24h % change\n   - 24h high and low (with timestamps)\n   - Number of data points collected (expected: ~144)\n   - Number of missed polls (gaps > 15 min)\n   - Number of alerts triggered (entries where price >= 70000 or 50%+ moves)\n4. Send daily report:\n   📈 BTC Daily Report\n   Open: $<open> → Close: $<close> (<change>%)\n   24h High: $<high> at <time>\n   24h Low: $<low> at <time>\n   Data points: <count>/144\n   Alerts triggered: <alert_count>",
+    agentTurn: {
+      thinking: "medium"
+    }
+  },
+  delivery: {
+    mode: "announce",
+    channel: "<CHANNEL>",
+    to: "<TARGET>"
+  }
+})
+```
+
+### Step 5: Write State
+
+Create `btc-monitor/state.yaml`:
+
+```yaml
+setup_complete: true
+api_url: "<API_URL>"
+field_path: "<FIELD_PATH>"
+delivery_channel: "<CHANNEL>"
+delivery_target: "<TARGET>"
+timezone: "<USER_TZ>"
+created_at: "<ISO timestamp>"
+cron_jobs:
+  poll: "btc-monitor:poll"
+  summary_5h: "btc-monitor:5h-summary"
+  daily: "btc-monitor:daily"
+```
+
+### Step 6: Confirm to User
+
+Tell the user:
+
+> ✅ **BTC Monitor is live.**
+>
+> I've set up 3 automated jobs:
+> - **Every 10 min** — poll your API, alert if BTC > $70k or 50%+ move
+> - **Every 5 hours** — price change summary
+> - **Every morning at 9am** — full 24-hour daily report
+>
+> Alerts go to: `<channel>`
+>
+> Commands:
+> - `/btc-monitor status` — check what's happening
+> - `/btc-monitor pause` — pause all monitoring
+> - `/btc-monitor resume` — resume monitoring
+> - `/btc-monitor stop` — remove everything
+>
+> First poll starting now...
+
+Then immediately run the first poll manually in the current session so the user sees it work.
+
+---
+
+## Alert Rules (reference for cron jobs)
+
+The 10-minute poll checks two conditions. Both are independent — check both every time.
+
+### Rule 1: Absolute Threshold
+
+```
+IF price >= 70000 THEN alert
+```
+
+Simple. Every time the price is at or above $70,000, fire an alert. This means the user might get repeated alerts while BTC stays above $70k — that's intentional. They want to know it's still up there.
+
+### Rule 2: Rapid Movement
+
+```
+IF abs((current_price - previous_price) / previous_price * 100) >= 50 THEN alert
+```
+
+Compare current price to the price from the previous poll (10 minutes ago). If it moved 50% or more in either direction, alert. This catches flash crashes and pumps.
+
+### No Alert
+
+If neither rule fires, the cron job responds `HEARTBEAT_OK` and the user sees nothing. Silent unless there's news.
+
+---
+
+## Price Log Format
+
+**File:** `btc-monitor/prices.jsonl`
+
+One JSON object per line, append-only:
+
+```jsonl
+{"ts":"2026-02-19T12:00:00Z","price":67432.50}
+{"ts":"2026-02-19T12:10:00Z","price":67501.20}
+{"ts":"2026-02-19T12:20:00Z","price":71050.00}
+```
+
+Rules:
+- Always append, never overwrite
+- Use ISO 8601 timestamps in UTC
+- Price is a number, no currency symbol
+- If the API call fails, do NOT write an entry (gap in data is better than bad data)
+- The 5h and 24h jobs read this file to compute summaries
+
+---
+
+## File Layout
+
+```
+btc-monitor/              ← this skill directory
+├── SKILL.md              ← you're reading it
+├── state.yaml            ← created during setup (tracks config + cron job IDs)
+├── prices.jsonl          ← created during setup (append-only price log)
+└── references/
+    └── api-troubleshooting.md  ← common API issues and fixes
+```
+
+Workspace files (created by the agent at runtime):
+```
+<workspace>/btc-monitor/
+├── state.yaml
+└── prices.jsonl
+```
